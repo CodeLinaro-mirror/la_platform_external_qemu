@@ -316,7 +316,11 @@ static std::unique_ptr<EmulatorAdvertisement> advertiser;
 static std::unique_ptr<EmulatorControllerService> grpcService;
 
 bool qemu_android_ports_setup() {
-    return android_ports_setup(getConsoleAgents(), true);
+    if (!android_ports_setup(getConsoleAgents(), true)) {
+        return false;
+    }
+    set_netsim_adb_port(android_adb_port);
+    return true;
 }
 
 static const std::string kCertFileName{"emulator-grpc.cer"};

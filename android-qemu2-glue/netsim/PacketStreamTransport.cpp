@@ -194,26 +194,6 @@ uint64_t PacketStreamerTransport::fromQemu(const uint8_t* buffer,
     return bufferSize;
 }
 
-void PacketStreamerTransport::qemuConnected() {
-    std::vector<PacketRequest> packets;
-    std::vector<std::vector<uint8_t>> toQemu;
-    {
-        std::lock_guard<std::mutex> guard(mWriterMutex);
-        if (!mSerializer) {
-            return;
-        }
-        packets = mSerializer->connectionStateChange(
-                PacketProtocol::ConnectionStateChange::QEMU_CONNECTED,
-                [&toQemu](uint8_t* bytes, size_t size) {
-                    if (bytes && size > 0) {
-                        toQemu.emplace_back(bytes, bytes + size);
-                    }
-                });
-        writeToQemu(std::move(toQemu));
-    }
-    writePackets(packets);
-}
-
 bool PacketStreamerTransport::await() {
     std::unique_lock<std::mutex> l(mAwaitMutex);
     mAwaitCondition.wait(l, [this] { return mDone; });

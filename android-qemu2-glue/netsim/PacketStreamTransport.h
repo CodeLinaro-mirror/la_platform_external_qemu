@@ -99,10 +99,6 @@ public:
     // Called when bytes are coming in from qemu.
     uint64_t fromQemu(const uint8_t* buffer, uint64_t bufferSize);
 
-    // Called when qemu has become available, the guest has now become active
-    // and is in a "blank" state.
-    void qemuConnected();
-
     // Blocks and waits until this connection has completed,
     // returns true if we should reconnect.
     bool await();
