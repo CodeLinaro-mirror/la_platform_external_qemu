@@ -323,4 +323,39 @@ TEST_F(HostAddressSpaceTest, MemoryMappingBoundsCheckAndWrite) {
               ops->remove_memory_mapping(kTopGpa, hostBuf.data(), kBufSize + 1));
 }
 
+TEST_F(HostAddressSpaceTest, RunDeallocationCallbacksOnceAndWithoutHoldingLock) {
+    auto ops = get_address_space_device_control_ops();
+    ASSERT_NE(nullptr, ops);
+
+    constexpr uint64_t kGpa = 0x2000'0000ULL;
+    constexpr uint64_t kReenterGpa = 0x2000'1000ULL;
+    struct State {
+        const address_space_device_control_ops* ops;
+        int outerCalls = 0;
+        int innerCalls = 0;
+    } state{ops, 0, 0};
+
+    ops->register_deallocation_callback(
+            &state, kGpa, [](void* ctx, uint64_t) {
+                auto* s = static_cast<State*>(ctx);
+                ++s->outerCalls;
+                // Re-entering the callback registry while executing a callback
+                // would self-deadlock if mContextsLock were still held.
+                s->ops->register_deallocation_callback(
+                        s, kReenterGpa, [](void* innerCtx, uint64_t) {
+                            ++static_cast<State*>(innerCtx)->innerCalls;
+                        });
+                s->ops->run_deallocation_callbacks(kReenterGpa);
+            });
+
+    ops->run_deallocation_callbacks(kGpa);
+    EXPECT_EQ(1, state.outerCalls);
+    EXPECT_EQ(1, state.innerCalls);
+
+    // Subsequent invocations must be idempotent no-ops.
+    ops->run_deallocation_callbacks(kGpa);
+    EXPECT_EQ(1, state.outerCalls);
+    EXPECT_EQ(1, state.innerCalls);
+}
+
 } // namespace android

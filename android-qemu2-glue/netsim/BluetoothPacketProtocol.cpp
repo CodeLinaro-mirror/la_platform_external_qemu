@@ -142,10 +142,6 @@ public:
         std::vector<PacketRequest> response;
 
         switch (state) {
-            case ConnectionStateChange::QEMU_CONNECTED:
-                // Reset android stack
-                toQemu((uint8_t*)reset_sequence, sizeof(reset_sequence));
-                break;
             case ConnectionStateChange::REMOTE_CONNECTED: {
                 // Reset android stack.
                 toQemu((uint8_t*)reset_sequence, sizeof(reset_sequence));

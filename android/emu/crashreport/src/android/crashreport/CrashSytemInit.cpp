@@ -11,12 +11,14 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <cstddef>
 #include <functional>
 #include <map>     // for map
 #include <memory>  // for unique_ptr
 #include <string>  // for basic_string, operator<
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>  // for vector<>::iterator
 
 #include "absl/strings/match.h"
@@ -30,6 +32,7 @@
 #include "aemu/base/system/Win32UnicodeString.h"
 #include "android/base/system/System.h"         // for System
 #include "android/crashreport/CrashConsent.h"   // for CrashReportDatabase
+#include "android/crashreport/CrashReportPruner.h"
 #include "android/crashreport/CrashReporter.h"  // for CrashReporter
 #include "android/crashreport/CrashpadLogSink.h"
 #include "android/crashreport/HangDetector.h"  // for HangDetector
@@ -152,6 +155,7 @@ public:
 
         // Get consent for any report that was not yet uploaded.
         std::vector<crashpad::UUID> toRemove;
+        std::unordered_set<std::string> protectedUuids;
         std::vector<CrashReportDatabase::Report> reports;
         std::vector<CrashReportDatabase::Report> pendingReports;
         mDatabase->GetCompletedReports(&reports);
@@ -171,6 +175,7 @@ public:
                 auto status = mConsentProvider->requestConsent(report);
                 switch (status) {
                     case CrashConsent::ReportAction::UPLOAD_REMOVE: {
+                        protectedUuids.insert(report.uuid.ToString());
                         std::thread upload(
                                 [this, report]() { processReport(report); });
                         upload.detach();
@@ -193,6 +198,16 @@ public:
 
         for (const auto& report : toRemove) {
             mDatabase->DeleteReport(report);
+        }
+
+        if (const size_t pruned = PruneDatabaseWithProtectedUuids(
+                    mDatabase.get(), kMaxCrashReportAgeDays,
+                    kMaxCrashDatabaseSizeMiB * 1024U, protectedUuids);
+            pruned > 0) {
+            dinfo("Pruned %zu local crash report(s) exceeding retention limits "
+                  "(max age: %d days, max database size: %zu MiB) from %s",
+                  pruned, kMaxCrashReportAgeDays, kMaxCrashDatabaseSizeMiB,
+                  message.c_str());
         }
     }
 

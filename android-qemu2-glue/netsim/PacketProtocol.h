@@ -42,10 +42,11 @@ using byte_writer = std::function<void(uint8_t*, size_t)>;
 class PacketProtocol {
 public:
     enum class ConnectionStateChange {
-        QEMU_CONNECTED,       // The device just became active (snapshot, machine start)
         QEMU_DISCONNECTED,    // The device is no longer in use (shutdown)
-        REMOTE_CONNECTED,     // The remote (grpc) endpoint just connected (endpoint active)
-        REMOTE_DISCONNECTED,  // The remote (grpc) endpoint is gone (shutdown, disconnect)
+        REMOTE_CONNECTED,     // The remote (grpc) endpoint just connected
+                              // (endpoint active)
+        REMOTE_DISCONNECTED,  // The remote (grpc) endpoint is gone (shutdown,
+                              // disconnect)
     };
 
     virtual ~PacketProtocol(){};

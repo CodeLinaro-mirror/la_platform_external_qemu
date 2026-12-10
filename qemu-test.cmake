@@ -97,6 +97,7 @@ set(SIMPLE_TESTS
     test-shift128
     test-string-input-visitor
     test-string-output-visitor
+    test-thread-signals
     test-timed-average
     test-uuid
     test-visitor-serialization
