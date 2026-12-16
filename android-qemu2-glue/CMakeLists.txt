@@ -149,6 +149,7 @@ android_add_test(
       utils/register_crash_info_unittest.cpp
       utils/uwb_device_unittest.cpp
       netsim/NfcPacketProtocol_unittest.cpp
+      netsim/NetsimConfig_unittest.cpp
       netsim/NetsimWifiForwarder_unittest.cpp)
 
 target_link_libraries(

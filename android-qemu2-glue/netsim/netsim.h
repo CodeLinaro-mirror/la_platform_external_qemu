@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
+#include <memory>
 #include <string>
 
 #include "backend/packet_streamer_client.h"
@@ -26,6 +27,8 @@ void register_netsim(const std::string address,
                      const std::string http_proxy,
                      const std::string netsim_args,
                      const std::string avd_path);
+
+void set_netsim_adb_port(int adb_port);
 
 netsim::packet::NetsimdOptions get_netsim_options();
 

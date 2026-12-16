@@ -34,6 +34,7 @@ android_add_library(
   SRC android/crashreport/Breadcrumb.cpp
       android/crashreport/CrashpadLogSink.cpp
       android/crashreport/CrashReporter.cpp
+      android/crashreport/CrashReportPruner.cpp
       android/crashreport/detectors/CrashDetectors.cpp
       android/crashreport/detectors/TimeoutMonitor.cpp
       android/crashreport/HangDetector.cpp
@@ -164,6 +165,7 @@ else()
     TARGET android-emu-crashreport-testing
     SRC android/crashreport/AnnotationBuffer_unittest.cpp
         android/crashreport/CrashDump_unittest.cpp
+        android/crashreport/CrashReportPruner_unittest.cpp
         android/crashreport/detectors/CrashDetectors_unittest.cpp
         android/crashreport/detectors/TimeoutMonitor_unittest.cpp
         android/crashreport/HangDetector_unittest.cpp

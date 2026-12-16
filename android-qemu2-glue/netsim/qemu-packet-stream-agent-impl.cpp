@@ -14,11 +14,13 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "PacketProtocol.h"
 #include "PacketStreamTransport.h"
@@ -44,6 +46,7 @@ extern "C" {
 #include "migration/vmstate.h"
 #include "hw/qdev-core.h"
 #include "qemu/main-loop.h"
+#include "sysemu/sysemu.h"
 }
 // IWYU pragma: end_keep
 // clang-format on
@@ -74,7 +77,10 @@ static struct {
     std::string controller_properties_file;
     netsim::packet::NetsimdOptions options;
     std::shared_ptr<DeviceInfo> device_info;
+    int adb_port = 0;
+    bool closed = false;
 } gNetsimConfiguration;
+static std::mutex gNetsimConfigurationLock;
 
 using android::qemu2::PacketStreamChardev;
 using android::qemu2::PacketStreamerTransport;
@@ -112,8 +118,9 @@ namespace qemu2 {
 bool set_netsim_device_transport(
         PacketStreamChardev* netsim,
         const std::shared_ptr<PacketStreamerTransport>& transport) {
-    const std::lock_guard<std::mutex> lock(gActiveDevicesLock);
-    if (!netsim || gActiveDevices.find(netsim) == gActiveDevices.end()) {
+    const std::scoped_lock lock(gActiveDevicesLock, gNetsimConfigurationLock);
+    if (gNetsimConfiguration.closed || !netsim ||
+        gActiveDevices.find(netsim) == gActiveDevices.end()) {
         return false;
     }
     netsim->impl->transport = transport;
@@ -122,23 +129,34 @@ bool set_netsim_device_transport(
 }  // namespace qemu2
 }  // namespace android
 
-static void netsim_chr_connect(PacketStreamChardev* netsim) {
+static void netsim_chr_connect(PacketStreamChardev* netsim,
+                               const std::string& label) {
     // TODO(jansene): The controller_properties_file could be defined as
     // properties on the chardev, v.s. injected here.
 
-    auto channelFactory = []() {
-        return netsim::packet::CreateChannel(gNetsimConfiguration.options);
+    netsim::packet::NetsimdOptions options;
+    std::shared_ptr<DeviceInfo> device_info;
+    {
+        const std::lock_guard<std::mutex> lock(gNetsimConfigurationLock);
+        if (gNetsimConfiguration.closed || !gNetsimConfiguration.device_info) {
+            return;
+        }
+        options = gNetsimConfiguration.options;
+        device_info = gNetsimConfiguration.device_info;
+    }
+
+    auto channelFactory = [options = std::move(options)]() {
+        return netsim::packet::CreateChannel(options);
     };
 
-    auto protocol = android::qemu2::getPacketProtocol(
-            netsim->parent.label, gNetsimConfiguration.device_info);
+    auto protocol = android::qemu2::getPacketProtocol(label, device_info);
 
     auto channel = channelFactory();
     if (!channel) {
         dwarning(
                 "Unable to connect to packet streamer, no %s emulation "
                 "available",
-                netsim->parent.label);
+                label.c_str());
         return;
     }
 
@@ -148,22 +166,22 @@ static void netsim_chr_connect(PacketStreamChardev* netsim) {
         return;
     }
     transport->start();
-    dinfo("Activated packet streamer for %s emulation", netsim->parent.label);
+    dinfo("Activated packet streamer for %s emulation", label.c_str());
 }
 
+static int netsim_chr_machine_done_hook(Chardev* chr);
+
 static void netsim_chr_open(Chardev* chr,
-                            ChardevBackend* backend,
+                            ChardevBackend* /*backend*/,
                             bool* be_opened,
-                            Error** errp) {
-    auto netsim = NETSIM_CHARDEV(chr);
-
-    // Directly opening the channel can take >2 seconds.. so let's just
-    // assume it succeeds and do it async. If this fails we will simply
-    // not respond to any hardware requests.
-    std::thread connect([netsim]() { netsim_chr_connect(netsim); });
-    connect.detach();
-
+                            Error** /*errp*/) {
+    // Defer connecting until chr_machine_done so qemu_android_ports_setup()
+    // populates DeviceInfo.adb_port before InitialInfo is sent. If opened
+    // after machine init has already completed, connect immediately.
     *be_opened = true;
+    if (machine_init_done) {
+        netsim_chr_machine_done_hook(chr);
+    }
 }
 
 static void netsim_chr_incoming_bh(void* opaque) {
@@ -197,14 +215,15 @@ static void netsim_chr_cleanup(Object* o) {
 
 static int netsim_chr_machine_done_hook(Chardev* chr) {
     PacketStreamChardev* netsim = NETSIM_CHARDEV(chr);
-    std::shared_ptr<PacketStreamerTransport> transport;
-    {
-        const std::lock_guard<std::mutex> lock(gActiveDevicesLock);
-        transport = netsim->impl->transport.lock();
-    }
-    if (transport) {
-        transport->qemuConnected();
-    }
+    std::string label = netsim->parent.label ? netsim->parent.label : "";
+
+    // Directly opening the channel can take >2 seconds, so assume it succeeds
+    // and connect async once ports setup has finished. If this fails we will
+    // simply not respond to any hardware requests.
+    std::thread connect([netsim, label = std::move(label)]() {
+        netsim_chr_connect(netsim, label);
+    });
+    connect.detach();
     return 0;
 }
 
@@ -234,20 +253,46 @@ static const TypeInfo char_netsim_type_info = {
 };
 
 void close_netsim() {
-    const std::lock_guard<std::mutex> lock(gActiveDevicesLock);
-    for (auto device : gActiveDevices) {
-        if (auto transport = device->impl->transport.lock()) {
-            transport->cancel();
+    std::vector<std::shared_ptr<PacketStreamerTransport>> to_cancel;
+    {
+        const std::scoped_lock lock(gActiveDevicesLock,
+                                    gNetsimConfigurationLock);
+        gNetsimConfiguration.closed = true;
+        gNetsimConfiguration.options = {};
+        gNetsimConfiguration.device_info.reset();
+        gNetsimConfiguration.adb_port = 0;
+        for (auto device : gActiveDevices) {
+            if (auto transport = device->impl->transport.lock()) {
+                to_cancel.push_back(std::move(transport));
+            }
         }
+    }
+    for (auto& transport : to_cancel) {
+        transport->cancel();
     }
 }
 
 netsim::packet::NetsimdOptions get_netsim_options() {
+    const std::lock_guard<std::mutex> lock(gNetsimConfigurationLock);
     return gNetsimConfiguration.options;
 }
 
 std::shared_ptr<DeviceInfo> get_netsim_device_info() {
+    const std::lock_guard<std::mutex> lock(gNetsimConfigurationLock);
     return gNetsimConfiguration.device_info;
+}
+
+void set_netsim_adb_port(int adb_port) {
+    const int normalized_port =
+            (adb_port > 0 && adb_port <= 65535) ? adb_port : 0;
+    const std::lock_guard<std::mutex> lock(gNetsimConfigurationLock);
+    gNetsimConfiguration.adb_port = normalized_port;
+    if (gNetsimConfiguration.device_info) {
+        auto updated =
+                std::make_shared<DeviceInfo>(*gNetsimConfiguration.device_info);
+        updated->set_adb_port(normalized_port);
+        gNetsimConfiguration.device_info = std::move(updated);
+    }
 }
 
 void register_netsim(const std::string address,
@@ -257,43 +302,55 @@ void register_netsim(const std::string address,
                      const std::string netsim_args,
                      const std::string avd_path) {
     netsim::packet::SetPacketStreamEndpoint(address);
-    gNetsimConfiguration.options = {
-            .no_cli_ui = !feature_is_enabled(kFeature_NetsimCliUi),
-            .no_web_ui = !feature_is_enabled(kFeature_NetsimWebUi),
+    const bool has_settings =
+            agentsAvailable() && getConsoleAgents()->settings != nullptr;
+    netsim::packet::NetsimdOptions options = {
+            .no_cli_ui =
+                    !has_settings || !feature_is_enabled(kFeature_NetsimCliUi),
+            .no_web_ui =
+                    !has_settings || !feature_is_enabled(kFeature_NetsimWebUi),
             .host_dns = dns_server,
             .http_proxy = http_proxy,
             .netsim_args = netsim_args,
     };
     DD("Producing channel: no_cli_ui: %d, no_web_ui %d, dns_server %s, "
        "netsim_args %s",
-       gNetsimConfiguration.options.no_cli_ui,
-       gNetsimConfiguration.options.no_web_ui,
-       gNetsimConfiguration.options.host_dns.c_str(),
-       gNetsimConfiguration.options.netsim_args.c_str());
-    gNetsimConfiguration.device_info = std::make_shared<DeviceInfo>();
-    gNetsimConfiguration.device_info->set_name(name);
-    gNetsimConfiguration.device_info->set_kind("EMULATOR");
+       options.no_cli_ui, options.no_web_ui, options.host_dns.c_str(),
+       options.netsim_args.c_str());
+    auto device_info = std::make_shared<DeviceInfo>();
+    device_info->set_name(name);
+    device_info->set_kind("EMULATOR");
     if (!avd_path.empty()) {
-        gNetsimConfiguration.device_info->set_avd_path(avd_path);
+        device_info->set_avd_path(avd_path);
     }
-    auto avd_info = getConsoleAgents()->settings->avdInfo();
-    gNetsimConfiguration.device_info->set_version(EMULATOR_VERSION_STRING);
-    if (auto sdk_version = avdInfo_getBuildPropertyString(
-                avd_info, "ro.build.version.sdk")) {
-        gNetsimConfiguration.device_info->set_sdk_version(sdk_version);
+    const AvdInfo* avd_info =
+            has_settings ? getConsoleAgents()->settings->avdInfo() : nullptr;
+    device_info->set_version(EMULATOR_VERSION_STRING);
+    if (avd_info) {
+        if (auto sdk_version = avdInfo_getBuildPropertyString(
+                    avd_info, "ro.build.version.sdk")) {
+            device_info->set_sdk_version(sdk_version);
+        }
+        if (auto build_id =
+                    avdInfo_getBuildPropertyString(avd_info, "ro.build.id")) {
+            device_info->set_build_id(build_id);
+        }
+        if (auto variant = avdInfo_getBuildPropertyString(avd_info,
+                                                          "ro.build.flavor")) {
+            device_info->set_variant(variant);
+        }
+        if (auto arch = avdInfo_getBuildPropertyString(avd_info,
+                                                       "ro.product.cpu.abi")) {
+            device_info->set_arch(arch);
+        }
     }
-    if (auto build_id =
-                avdInfo_getBuildPropertyString(avd_info, "ro.build.id")) {
-        gNetsimConfiguration.device_info->set_build_id(build_id);
+    const std::lock_guard<std::mutex> lock(gNetsimConfigurationLock);
+    gNetsimConfiguration.closed = false;
+    gNetsimConfiguration.options = std::move(options);
+    if (gNetsimConfiguration.adb_port > 0) {
+        device_info->set_adb_port(gNetsimConfiguration.adb_port);
     }
-    if (auto variant =
-                avdInfo_getBuildPropertyString(avd_info, "ro.build.flavor")) {
-        gNetsimConfiguration.device_info->set_variant(variant);
-    }
-    if (auto arch = avdInfo_getBuildPropertyString(avd_info,
-                                                   "ro.product.cpu.abi")) {
-        gNetsimConfiguration.device_info->set_arch(arch);
-    }
+    gNetsimConfiguration.device_info = std::move(device_info);
 }
 
 static void register_types(void) {

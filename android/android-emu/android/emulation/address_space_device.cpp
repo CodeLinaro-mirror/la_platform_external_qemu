@@ -29,8 +29,10 @@
 
 #include <cstring>
 #include <map>
-#include <unordered_map>
 #include <memory>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 using android::base::AutoLock;
 using android::base::LazyInstance;
@@ -179,18 +181,25 @@ public:
     }
 
     void runDeallocationCallbacks(uint64_t gpa) {
-        AutoLock lock(mContextsLock);
+        std::vector<DeallocationCallbackEntry> callbacks;
+        {
+            AutoLock lock(mContextsLock);
 
-        auto it = mDeallocationCallbacks.find(gpa);
-        if (it == mDeallocationCallbacks.end()) return;
+            auto it = mDeallocationCallbacks.find(gpa);
+            if (it == mDeallocationCallbacks.end()) return;
 
-        auto& callbacks = it->second;
-
-        for (auto& entry: callbacks) {
-            entry.func(entry.context, gpa);
+            callbacks = std::move(it->second);
+            mDeallocationCallbacks.erase(it);
         }
 
-        mDeallocationCallbacks.erase(gpa);
+        // Invoke callbacks outside mContextsLock so callers that unmap VM
+        // memory (acquiring the QEMU iothread lock / VmLock) cannot invert lock
+        // ordering against vCPU MMIO paths that hold VmLock before mContextsLock.
+        for (auto& entry : callbacks) {
+            if (entry.func) {
+                entry.func(entry.context, gpa);
+            }
+        }
     }
 
     AddressSpaceDeviceContext* handleToContext(uint32_t handle) {

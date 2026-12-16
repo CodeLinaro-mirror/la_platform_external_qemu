@@ -27,6 +27,7 @@
 #include "aemu/base/IOVector.h"
 #include "aemu/base/sockets/ScopedSocket.h"
 #include "aemu/base/sockets/SocketUtils.h"
+#include "android-qemu2-glue/netsim/netsim.h"
 #include "android/network/GenericNetlinkMessage.h"
 #include "android/network/mac80211_hwsim.h"
 #include "backend/packet_streamer_client.h"
@@ -37,6 +38,8 @@
 #include "netsim/packet_streamer.pb.h"
 
 extern "C" {
+bool machine_init_done = true;
+
 void qemu_chr_be_write(void* /*s*/, uint8_t* /*buf*/, int /*len*/) {}
 
 void register_module_init(void (* /*fn*/)(void), int /*type*/) {}
@@ -227,11 +230,13 @@ protected:
     // Success-path tests get a generous per-attempt deadline so they do not
     // depend on connect latency; the wedged-endpoint test shortens it.
     void SetUp() override {
+        close_netsim();
         netsim::packet::SetConnectionBudgetForTesting(std::chrono::seconds(1),
                                                       milliseconds(10));
     }
 
     void TearDown() override {
+        close_netsim();
         netsim::packet::SetPacketStreamEndpoint("default");
         netsim::packet::SetConnectionBudgetForTesting(std::chrono::seconds(1),
                                                       std::chrono::seconds(1));
@@ -383,6 +388,32 @@ TEST_F(NetsimWifiForwarderTest,
     }
     EXPECT_TRUE(saw_zero_return);
     EXPECT_EQ(forwarder.send(frame_iov), 0);
+
+    forwarder.stop();
+    server->Shutdown();
+}
+
+TEST_F(NetsimWifiForwarderTest, InitSendsConfiguredAdbPortInInitialInfo) {
+    ControllablePacketStreamerService service;
+    int selected_port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(),
+                             &selected_port);
+    builder.RegisterService(&service);
+    std::unique_ptr<grpc::Server> server = builder.BuildAndStart();
+    ASSERT_NE(server, nullptr);
+
+    register_netsim(LoopbackEndpoint(selected_port), "Pixel_9", "", "", "", "");
+    set_netsim_adb_port(5557);
+
+    NetsimWifiForwarder forwarder([](const uint8_t*, size_t) { return 0; },
+                                  [](size_t) { return true; });
+    ASSERT_TRUE(forwarder.init());
+    ASSERT_TRUE(service.WaitForRequests(1, milliseconds(1000)));
+    auto reqs = service.ReceivedRequests();
+    ASSERT_EQ(reqs.size(), 1u);
+    ASSERT_TRUE(reqs[0].has_initial_info());
+    EXPECT_EQ(reqs[0].initial_info().device_info().adb_port(), 5557);
 
     forwarder.stop();
     server->Shutdown();
